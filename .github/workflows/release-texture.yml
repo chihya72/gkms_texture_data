@@ -1,161 +1,103 @@
 name: Release texture pack
-
 on:
   push:
-    branches:
-      - master
+    branches: [master]
+    paths:
+      - 'atlas/**'
+      - 'image/**'
+      - '!image/comic/**'
+      - 'others/**'
+      - 'texture_version.txt'
   workflow_dispatch:
-    inputs:
-      force_update:
-        description: 'Run release check manually'
-        required: false
-        default: true
-        type: boolean
 
 permissions:
   contents: write
-
+concurrency:
+  group: publish-base-textures
+  cancel-in-progress: false
 jobs:
-  build-release:
-    if: github.actor != 'github-actions[bot]'
-    runs-on: ubuntu-latest
-
+  release:
+    if: github.ref == 'refs/heads/master'
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      STABLE: ${{ vars.TEXTURE_BASE_STABLE }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-
-      - name: Configure Git
+          ref: master
+      - name: Choose pack version
+        id: version
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-      - name: Detect repo changes since latest tag
-        id: changes
-        shell: bash
+          $ErrorActionPreference = 'Stop'
+          function Invoke-PackGit([string[]]$Params) {
+            & git @Params
+            if ($LASTEXITCODE -ne 0) { throw "git failed ($LASTEXITCODE)" }
+          }
+          $file = Join-Path $PWD 'texture_version.txt'
+          $v = (Get-Content -LiteralPath $file -Raw).Trim()
+          if ($v -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid pack version $v" }
+          $tag = Invoke-PackGit -Params @('tag','--list',$v)
+          if ($tag) {
+            $diff = Invoke-PackGit -Params @('diff','--name-only',$v,'HEAD','--','atlas','image','others',':(exclude)image/comic/**')
+            if (!$diff) {
+              Write-Host 'Nothing to publish'
+              return
+            }
+            $previous = [version]$v
+            $v = "$($previous.Major).$($previous.Minor).$($previous.Build + 1)"
+            [IO.File]::WriteAllText($file, $v + [char]10)
+            Invoke-PackGit -Params @('config','user.name','github-actions[bot]')
+            Invoke-PackGit -Params @('config','user.email','41898282+github-actions[bot]@users.noreply.github.com')
+            Invoke-PackGit -Params @('add','--','texture_version.txt')
+            Invoke-PackGit -Params @('commit','-m',"chore: bump texture version to $v")
+            Invoke-PackGit -Params @('push','origin','HEAD:master')
+          }
+          $revision = Invoke-PackGit -Params @('rev-parse','HEAD')
+          "version=$v" >> $env:GITHUB_OUTPUT
+          "revision=$revision" >> $env:GITHUB_OUTPUT
+      - name: Package native PNGs
+        if: steps.version.outputs.version != ''
         run: |
-          git fetch --tags --force
-
-          latest_tag=$(git tag --sort=-v:refname | head -n1 || true)
-          echo "latest_tag=$latest_tag" >> "$GITHUB_OUTPUT"
-
-          if [ -z "$latest_tag" ]; then
-            echo "No existing tag found. A new release will be created."
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          diff_output=$(git diff --name-status "$latest_tag" HEAD || true)
-
-          if [ -n "$diff_output" ]; then
-            echo "Changes detected since tag $latest_tag:"
-            echo "$diff_output"
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "No repository changes detected since tag $latest_tag."
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Stop when no releasable changes are found
-        if: steps.changes.outputs.changed != 'true'
-        run: |
-          echo "No file content or filename changes found since the latest tag. Skipping tag and release."
-
-      - name: Bump version
-        if: steps.changes.outputs.changed == 'true'
-        id: bump
-        shell: bash
-        run: |
-          if [ ! -f texture_version.txt ]; then
-            echo "texture_version.txt not found at repository root"
-            exit 1
-          fi
-
-          current_version=$(tr -d '[:space:]' < texture_version.txt)
-          IFS='.' read -r major minor patch <<< "$current_version"
-
-          if [ -z "$major" ] || [ -z "$minor" ] || [ -z "$patch" ]; then
-            echo "Invalid version format in texture_version.txt: $current_version"
-            exit 1
-          fi
-
-          new_version="$major.$minor.$((patch + 1))"
-          echo "$new_version" > texture_version.txt
-
-          echo "current_version=$current_version" >> "$GITHUB_OUTPUT"
-          echo "new_version=$new_version" >> "$GITHUB_OUTPUT"
-
-      - name: Commit bumped version
-        if: steps.changes.outputs.changed == 'true'
-        run: |
-          git add texture_version.txt
-          git commit -m "chore: bump version to ${{ steps.bump.outputs.new_version }}"
-          git push origin HEAD:${{ github.ref_name }}
-
-      - name: Create release archive
-        if: steps.changes.outputs.changed == 'true'
-        run: |
-          rm -rf build texture2d.zip
-          mkdir -p build/texture2d
-
-          cp -r atlas build/texture2d/
-          cp -r image build/texture2d/
-          cp -r others build/texture2d/
-          cp texture_version.txt build/texture2d/
-
-          cd build
-          zip -r texture2d.zip texture2d
-          mv texture2d.zip ../
-
-      - name: Generate checksum
-        if: steps.changes.outputs.changed == 'true'
-        run: |
-          sha256sum texture2d.zip > SHA256SUMS
-
-      - name: Create and push tag
-        if: steps.changes.outputs.changed == 'true'
-        run: |
-          git tag "${{ steps.bump.outputs.new_version }}"
-          git push origin "${{ steps.bump.outputs.new_version }}"
-
-      - name: Create release
-        if: steps.changes.outputs.changed == 'true'
+          & (Join-Path $PWD '.github\Pack.ps1')
+          $sum = (Get-FileHash -LiteralPath (Join-Path $PWD 'texture2d.zip') -Algorithm SHA256).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText((Join-Path $PWD 'SHA256SUMS'), "$sum  texture2d.zip" + [char]10)
+      - name: Sync stable assets to Cloudflare R2
+        if: steps.version.outputs.version != '' && env.STABLE == 'true'
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release create "${{ steps.bump.outputs.new_version }}" texture2d.zip SHA256SUMS \
-            --title "${{ steps.bump.outputs.new_version }}" \
-            --notes "Automated release for version ${{ steps.bump.outputs.new_version }}"
-
-      - name: Upload release files to Cloudflare R2
-        if: steps.changes.outputs.changed == 'true'
-        env:
+          VERSION: ${{ steps.version.outputs.version }}
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           AWS_DEFAULT_REGION: auto
-          VERSION: ${{ steps.bump.outputs.new_version }}
+          BUCKET: ${{ secrets.R2_BUCKET }}
+          ENDPOINT: ${{ secrets.R2_ENDPOINT }}
         run: |
-          aws s3 cp texture2d.zip "s3://${{ secrets.R2_BUCKET }}/releases/$VERSION/texture2d.zip" \
-            --endpoint-url "${{ secrets.R2_ENDPOINT }}" \
-            --cache-control "public, max-age=31536000, immutable" \
-            --content-type "application/zip"
-
-          aws s3 cp SHA256SUMS "s3://${{ secrets.R2_BUCKET }}/releases/$VERSION/SHA256SUMS" \
-            --endpoint-url "${{ secrets.R2_ENDPOINT }}" \
-            --cache-control "public, max-age=31536000, immutable" \
-            --content-type "text/plain"
-
-      - name: Upload ping file to Cloudflare R2
-        if: steps.changes.outputs.changed == 'true'
+          $ErrorActionPreference = 'Stop'
+          function Send-TextureAsset($File, $Key, $Type, $Cache) {
+            [string[]]$params = @('s3','cp',$File,"s3://$env:BUCKET/$Key",'--endpoint-url',$env:ENDPOINT,'--cache-control',$Cache,'--content-type',$Type)
+            & aws @params
+            if ($LASTEXITCODE -ne 0) { throw "R2 sync failed ($LASTEXITCODE)" }
+          }
+          $cache = 'public, max-age=31536000, immutable'
+          Send-TextureAsset 'texture2d.zip' "releases/$env:VERSION/texture2d.zip" 'application/zip' $cache
+          Send-TextureAsset 'SHA256SUMS' "releases/$env:VERSION/SHA256SUMS" 'text/plain' $cache
+          [IO.File]::WriteAllBytes((Join-Path $PWD 'ping.bin'),[Security.Cryptography.RandomNumberGenerator]::GetBytes(131072))
+          Send-TextureAsset 'ping.bin' 'ping.bin' 'application/octet-stream' 'no-store'
+      - name: Publish base textures
+        if: steps.version.outputs.version != ''
         env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          AWS_DEFAULT_REGION: auto
+          VERSION: ${{ steps.version.outputs.version }}
+          REVISION: ${{ steps.version.outputs.revision }}
         run: |
-          dd if=/dev/urandom of=ping.bin bs=1024 count=128
-
-          aws s3 cp ping.bin "s3://${{ secrets.R2_BUCKET }}/ping.bin" \
-            --endpoint-url "${{ secrets.R2_ENDPOINT }}" \
-            --cache-control "no-store" \
-            --content-type "application/octet-stream"
+          [string[]]$params = @('release','create',$env:VERSION,'texture2d.zip','SHA256SUMS','--target',$env:REVISION,'--title',"基础贴图包 $env:VERSION")
+          if ($env:STABLE -eq 'true') {
+            $params += @('--notes','基础贴图包。漫画须从 chihya72/gkms_comic_data 独立下载。')
+          } else {
+            $params += @('--prerelease','--latest=false','--notes','分包预览，仅包含基础贴图。旧版插件请继续使用正式版，以免覆盖已装漫画。')
+          }
+          & gh @params
+          if ($LASTEXITCODE -ne 0) { throw "Release failed ($LASTEXITCODE)" }
