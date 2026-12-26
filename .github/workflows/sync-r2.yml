@@ -1,0 +1,108 @@
+name: Sync texture releases to R2
+on:
+  workflow_dispatch:
+  workflow_run:
+    workflows: ['Release texture pack']
+    types: [completed]
+  # Comic releases live in a different repository. Check metadata only.
+  schedule:
+    - cron: '18 * * * *'
+
+permissions:
+  contents: read
+concurrency:
+  group: texture-r2
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - repo: gkms_texture_data
+            asset: texture2d.zip
+            versionfile: texture2d/texture_version.txt
+          - repo: gkms_comic_data
+            asset: texture2d-comic.zip
+            versionfile: texture2d-comic/comic_version.txt
+    env:
+      REPO_NAME: ${{ matrix.repo }}
+      ASSET_NAME: ${{ matrix.asset }}
+      VERSION_FILE: ${{ matrix.versionfile }}
+    steps:
+      - name: Read published version
+        id: release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repo = $env:REPO_NAME
+          $asset = $env:ASSET_NAME
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN" }
+          $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/chihya72/$repo/releases" -Headers $headers
+          $release = $releases | Where-Object {
+            !$_.draft -and $_.tag_name -match '^\d+\.\d+\.\d+$' -and
+            ($_.assets.name -ccontains $asset) -and
+            (($repo -eq 'gkms_texture_data' -and [version]$_.tag_name -ge [version]'1.0.18') -or
+             ($repo -eq 'gkms_comic_data' -and !$_.prerelease))
+          } | Sort-Object { [version]$_.tag_name } -Descending | Select-Object -First 1
+          if (!$release) { throw "Missing release for $repo" }
+          $version = $release.tag_name
+          $public = "https://cf.gakumas.cn/$repo"
+          $existing = Invoke-WebRequest -Uri "$public/latest.json" -SkipHttpErrorCheck
+          if ($existing.StatusCode -eq 200) {
+            $current = ($existing.Content | ConvertFrom-Json).tag_name
+            if ([version]$current -ge [version]$version) {
+              Write-Host "$repo already synced: $current"
+              return
+            }
+          } elseif ($existing.StatusCode -ne 404) { throw "R2 metadata HTTP $($existing.StatusCode)" }
+          $meta = $release.assets | Where-Object name -CEQ $asset
+          $path = Join-Path $PWD $asset
+          $url = "https://github.com/chihya72/$repo/releases/download/$version/$asset"
+          Invoke-WebRequest -Uri $url -OutFile $path
+          if ((Get-Item -LiteralPath $path).Length -ne $meta.size) { throw 'Incomplete archive' }
+          $zip = [IO.Compression.ZipFile]::OpenRead($path)
+          try {
+            $reader = [IO.StreamReader]::new($zip.GetEntry($env:VERSION_FILE).Open())
+            try { if ($reader.ReadToEnd().Trim() -ne $version) { throw 'Unexpected version' } }
+            finally { $reader.Dispose() }
+            foreach ($entry in $zip.Entries) {
+              if ($entry.FullName -ceq $env:VERSION_FILE) { continue }
+              if ($repo -eq 'gkms_texture_data') {
+                if ($entry.FullName -cnotmatch '^texture2d/(atlas|image|others)/.+\.png$' -or $entry.FullName -like 'texture2d/image/comic/*') { throw 'Unexpected base file' }
+              } elseif ($entry.FullName -cnotmatch '^texture2d-comic/image/comic/(1ko|4ko)/[^/]+\.png$') { throw 'Unexpected comic file' }
+            }
+          } finally { $zip.Dispose() }
+          $info = [ordered]@{
+            tag_name=$version
+            name=$release.name
+            body=if ($repo -eq 'gkms_texture_data') { '基础贴图包含图集、教程和培育总结。漫画单独下载。' } else { '漫画包含一格、四格和四格缩略图。' }
+            published_at=$release.published_at
+            assets=@(@{name=$asset; size=$meta.size; browser_download_url="$public/$version/$asset"})
+          }
+          $info | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $PWD 'latest.json') -Encoding utf8NoBOM
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - name: Upload archive before publishing its version
+        if: steps.release.outputs.version != ''
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          BUCKET: ${{ secrets.R2_BUCKET }}
+          ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Send-PackObject($file,$key,$type,$cache) {
+            [string[]]$argsList = @('s3','cp',$file,"s3://$env:BUCKET/$env:REPO_NAME/$key",'--endpoint-url',$env:ENDPOINT,'--content-type',$type,'--cache-control',$cache,'--only-show-errors')
+            & aws @argsList
+            if ($LASTEXITCODE -ne 0) { throw "Upload failed for $file" }
+          }
+          Send-PackObject $env:ASSET_NAME "$env:VERSION/$env:ASSET_NAME" 'application/zip' 'public, max-age=31536000, immutable'
+          Send-PackObject 'latest.json' 'latest.json' 'application/json; charset=utf-8' 'no-store'
