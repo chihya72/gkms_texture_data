@@ -1,0 +1,90 @@
+name: Verify public solver API
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths: ['.github/workflows/check-solver.yml', 'solver/CheckFeed.m']
+  workflow_run:
+    workflows: ['Sync solver data to R2']
+    types: [completed]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-latest, macos-15]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: solver
+      - name: Verify public metadata and compare the downloaded file
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $api = 'https://texture.gakumas.cn/api/gkms_solver_data'
+          $file = Join-Path $PWD 'solver\solver-v1.json'
+          $expected = [IO.File]::ReadAllBytes($file)
+          $doc = Get-Content -LiteralPath $file -Raw -Encoding utf8 | ConvertFrom-Json
+          $info = Invoke-RestMethod -Uri $api -TimeoutSec 40 -UserAgent 'GakumasLocalify'
+          $asset = $info.assets[0]
+          if ($info.tag_name -cne "v$($doc.revision)" -or $asset.name -cne 'solver-v1.json' -or
+              $asset.size -ne $expected.Length -or
+              $asset.browser_download_url -cne "https://cf.gakumas.cn/gkms_solver_data/$($info.tag_name)/solver-v1.json") {
+            throw 'Unexpected public manifest'
+          }
+          $response = Invoke-WebRequest -Uri $asset.browser_download_url -TimeoutSec 40 -UserAgent 'GakumasLocalify'
+          if (![Linq.Enumerable]::SequenceEqual[byte]($response.RawContentStream.ToArray(),$expected)) { throw 'Unexpected data' }
+          Write-Host "$api -> $($info.tag_name), $($expected.Length) bytes match"
+      - name: Test Windows WinHTTP
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Read-WinHttpBytes([string]$url) {
+            $request = New-Object -ComObject WinHttp.WinHttpRequest.5.1
+            $request.SetTimeouts(15000,15000,15000,45000)
+            $request.Open('GET',$url,$false)
+            $request.SetRequestHeader('User-Agent','GakumasLocalify')
+            $request.Send()
+            if ($request.Status -ne 200) { throw "HTTP $($request.Status)" }
+            return ,([byte[]]$request.ResponseBody)
+          }
+          $data = Read-WinHttpBytes 'https://texture.gakumas.cn/api/gkms_solver_data'
+          $info = [Text.Encoding]::UTF8.GetString($data) | ConvertFrom-Json
+          $expected = [IO.File]::ReadAllBytes((Join-Path $PWD 'solver\solver-v1.json'))
+          $url = $info.assets[0].browser_download_url
+          if (!$url.StartsWith('https://cf.gakumas.cn/gkms_solver_data/')) { throw 'Unexpected asset URL' }
+          if (![Linq.Enumerable]::SequenceEqual[byte]((Read-WinHttpBytes $url),$expected)) { throw 'WinHTTP mismatch' }
+          Write-Host "WinHTTP $($info.tag_name) verified"
+      - name: Run a standalone Foundation download on the iOS Simulator
+        if: runner.os == 'macOS'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Invoke-AppleSdk([string[]]$arguments) {
+            & xcrun @arguments
+            if ($LASTEXITCODE -ne 0) { throw "Apple SDK failure ($LASTEXITCODE)" }
+          }
+          $sim = (Invoke-AppleSdk @('simctl','list','devices','available','--json') | Out-String | ConvertFrom-Json).devices
+          $phone = $sim.PSObject.Properties | Where-Object { $_.Name -match 'SimRuntime.iOS-' } |
+              ForEach-Object { $_.Value } | Where-Object { $_.isAvailable -and $_.name -like 'iPhone*' } | Select-Object -First 1
+          if (!$phone) { throw 'No iPhone simulator' }
+          $sdk = Invoke-AppleSdk @('--sdk','iphonesimulator','--show-sdk-path')
+          $source = Join-Path $PWD 'solver\CheckFeed.m'
+          $exe = Join-Path $env:RUNNER_TEMP 'CheckFeed'
+          $arch = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+          $cpu = if ($arch -eq 'Arm64') { 'arm64' } else { 'x86_64' }
+          Invoke-AppleSdk @('--sdk','iphonesimulator','clang','-arch',$cpu,'-isysroot',$sdk,
+              '-mios-simulator-version-min=15.0','-fobjc-arc','-framework','Foundation','-lz',$source,'-o',$exe)
+          Write-Host "Testing on $($phone.name), $cpu"
+          Invoke-AppleSdk @('simctl','bootstatus',$phone.udid,'-b')
+          $pack = Join-Path $PWD 'solver\solver-v1.json'
+          Invoke-AppleSdk @('simctl','spawn',$phone.udid,$exe,$pack)
