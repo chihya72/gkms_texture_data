@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [windows-latest, macos-15]
+        runner: [windows-latest, macos-latest]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 12
     steps:
@@ -64,6 +64,27 @@ jobs:
           if (!$url.StartsWith('https://cf.gakumas.cn/gkms_solver_data/')) { throw 'Unexpected asset URL' }
           if (![Linq.Enumerable]::SequenceEqual[byte]((Read-WinHttpBytes $url),$expected)) { throw 'WinHTTP mismatch' }
           Write-Host "WinHTTP $($info.tag_name) verified"
+      - name: Check the API route and existing texture feeds
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $base = 'https://texture.gakumas.cn/api/'
+          $checks = @(
+            @('HEAD','gkms_solver_data',200), @('OPTIONS','gkms_solver_data',204),
+            @('GET','gkms_solver_data/',404), @('GET','gkms_texture_base',200),
+            @('GET','gkms_comic_data',200), @('GET','gkms_texture_data',200)
+          )
+          foreach ($check in $checks) {
+            $res = Invoke-WebRequest -Uri ($base + $check[1]) -Method $check[0] -TimeoutSec 30 -SkipHttpErrorCheck
+            Write-Host "$($check[0]) $($check[1]) HTTP $($res.StatusCode)"
+            if ($res.StatusCode -ne $check[2]) { throw 'Unexpected API response' }
+            if ($check[0] -eq 'GET' -and $check[2] -eq 200) {
+              $info = $res.Content | ConvertFrom-Json
+              if (!$info.tag_name -or !$info.assets.Count) { throw 'Invalid translation metadata' }
+              Write-Host "$($check[1]) $($info.tag_name)"
+            }
+          }
       - name: Run a standalone Foundation download on the iOS Simulator
         if: runner.os == 'macOS'
         shell: pwsh
