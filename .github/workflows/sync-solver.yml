@@ -1,0 +1,114 @@
+name: Sync solver data to R2
+on:
+  push:
+    branches: [master]
+    paths: ['solver/solver-v1.json']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: solver-r2
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.ref == 'refs/heads/master'
+    runs-on: windows-latest
+    timeout-minutes: 8
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: solver
+      - name: Validate the solver data and prepare the release metadata
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $file = Join-Path $PWD 'solver\solver-v1.json'
+          $size = (Get-Item -LiteralPath $file).Length
+          if ($size -lt 1 -or $size -gt 768KB) { throw 'Unexpected solver file size' }
+          $doc = Get-Content -LiteralPath $file -Raw -Encoding utf8 | ConvertFrom-Json -Depth 32
+          if ($doc.format -ne 1 -or $doc.rules -ne 91 -or $doc.layout -ne 27 -or
+              $doc.revision -isnot [long] -or $doc.revision -lt 1 -or $doc.revision -gt 2147483647 -or
+              $doc.rawSize -lt 137704 -or $doc.rawSize -gt 6MB -or ($doc.rawSize % 8) -ne 0 -or
+              $doc.strategies -isnot [array] -or $doc.strategies.Count -gt 128 -or !$doc.master) {
+            throw 'Incompatible data. Check the plugin version and the local replay tests.'
+          }
+          $memory = [IO.MemoryStream]::new([Convert]::FromBase64String($doc.tables))
+          $stream = [IO.Compression.ZLibStream]::new($memory, [IO.Compression.CompressionMode]::Decompress)
+          try {
+            $buffer = [byte[]]::new(8192)
+            $length = 0
+            while (($n = $stream.Read($buffer,0,$buffer.Length)) -gt 0) {
+              $length += $n
+              if ($length -gt $doc.rawSize) { throw 'Invalid unpacked size' }
+            }
+            if ($length -ne $doc.rawSize) { throw 'Incomplete solver data' }
+          } finally { $stream.Dispose(); $memory.Dispose() }
+          $tag = "v$($doc.revision)"
+          $asset = 'solver-v1.json'
+          $base = 'https://cf.gakumas.cn/gkms_solver_data'
+          $info = [ordered]@{
+            tag_name = $tag
+            name = "GKMS solver data $tag"
+            body = "Master $($doc.master), rules $($doc.rules), layout $($doc.layout)"
+            published_at = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+            assets = @(@{name=$asset; size=$size; browser_download_url="$base/$tag/$asset"})
+          }
+          $info | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'latest.json') -Encoding utf8NoBOM
+          Write-Host "$tag validated. $size bytes."
+      - name: Publish versioned data before the live manifest
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          BUCKET: ${{ secrets.R2_BUCKET }}
+          ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $file = Join-Path $PWD 'solver\solver-v1.json'
+          $latest = Join-Path $env:RUNNER_TEMP 'latest.json'
+          $info = Get-Content -LiteralPath $latest -Raw | ConvertFrom-Json
+          $tag = $info.tag_name
+          $public = 'https://cf.gakumas.cn/gkms_solver_data'
+          function Send-SolverObject([string]$source, [string]$object, [string]$cache) {
+            [string[]]$arguments = @('s3','cp',$source,"s3://$env:BUCKET/gkms_solver_data/$object",
+                '--endpoint-url',$env:ENDPOINT,'--content-type','application/json; charset=utf-8',
+                '--cache-control',$cache,'--only-show-errors')
+            & aws @arguments
+            if ($LASTEXITCODE -ne 0) { throw "Failed to upload $object" }
+          }
+          function Get-SolverObject([string]$url) {
+            $r = Invoke-WebRequest -Uri "$url`?check=$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT" -SkipHttpErrorCheck -TimeoutSec 30
+            if ($r.StatusCode -notin 200,404) { throw "Unexpected R2 HTTP $($r.StatusCode)" }
+            return $r
+          }
+          $old = Get-SolverObject "$public/latest.json"
+          if ($old.StatusCode -eq 200) {
+            $oldTag = ($old.Content | ConvertFrom-Json).tag_name
+            if ($oldTag -cnotmatch '^v[1-9][0-9]*$' -or [int]$oldTag.Substring(1) -gt [int]$tag.Substring(1)) {
+              throw 'Refusing to downgrade. Publish a higher revision to roll back.'
+            }
+          }
+          $url = $info.assets[0].browser_download_url
+          $expected = [IO.File]::ReadAllBytes($file)
+          $prior = Get-SolverObject $url
+          if ($prior.StatusCode -eq 404) {
+            Send-SolverObject $file "$tag/solver-v1.json" 'public, max-age=31536000, immutable'
+          } elseif (![Linq.Enumerable]::SequenceEqual[byte]($prior.RawContentStream.ToArray(),$expected)) {
+            throw 'This revision already has different data. Increase revision.'
+          }
+          $check = Invoke-WebRequest -Uri $url -TimeoutSec 30
+          if (![Linq.Enumerable]::SequenceEqual[byte]($check.RawContentStream.ToArray(),$expected)) {
+            throw 'Public file mismatch. Manifest unchanged.'
+          }
+          if ($oldTag -ceq $tag) { Write-Host "$tag already live"; return }
+          Send-SolverObject $latest 'latest.json' 'no-store'
+          $published = Invoke-RestMethod -Uri "$public/latest.json" -TimeoutSec 30
+          if ($published.tag_name -cne $tag -or $published.assets[0].browser_download_url -cne $url) {
+            throw 'Public release metadata did not update'
+          }
+          Write-Host "Published $tag at $url"
